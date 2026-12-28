@@ -1,42 +1,45 @@
-// Root build file. Per-module configuration lives in each subproject's
-// build.gradle.kts; this file only carries cross-cutting bits like the
-// shared group/version + the nexus-publish + signing wiring for Maven
-// Central releases.
-
-plugins {
-    // nexus-publish handles the staging-repo lifecycle Sonatype expects:
-    // `publishAllPublicationsToSonatypeRepository` followed by
-    // `closeAndReleaseSonatypeStagingRepository`. The version below is the
-    // last-stable as of the time this was added; bump in lockstep with
-    // the Gradle Plugin Portal release notes.
-    id("io.github.gradle-nexus.publish-plugin") version "2.0.0"
-}
+// Per-module configuration lives in each subproject. This file holds what the
+// published modules share: coordinates, POM details and the bundle repository.
 
 allprojects {
-    group = "io.authio"
+    group = "com.authio"
     version = "0.1.0"
-
-    // Lock every resolvable configuration to the versions recorded in each
-    // project's gradle.lockfile. Regenerate after changing a dependency:
-    //   ./gradlew :authio-core:dependencies :authio-android:dependencies \
-    //     :examples:jetpack-compose:dependencies --write-locks \
-    //     -Pauthio.includeAndroid=true
-    dependencyLocking {
-        lockAllConfigurations()
-    }
 }
 
-// Sonatype OSSRH (Maven Central) staging endpoint configuration. The
-// credentials come from env vars at publish time; without them the
-// repository block resolves to nothing and the publish task fails fast
-// rather than silently uploading to a misconfigured destination.
-nexusPublishing {
-    repositories {
-        sonatype {
-            nexusUrl.set(uri("https://s01.oss.sonatype.org/service/local/"))
-            snapshotRepositoryUrl.set(uri("https://s01.oss.sonatype.org/content/repositories/snapshots/"))
-            username.set(providers.environmentVariable("MAVEN_USERNAME").orElse(""))
-            password.set(providers.environmentVariable("MAVEN_PASSWORD").orElse(""))
+subprojects {
+    plugins.withId("maven-publish") {
+        configure<PublishingExtension> {
+            // `./gradlew publish` only writes here. Signing and the upload to
+            // Maven Central happen in a separate CI job, so the build never
+            // sees the keys (see README, Publishing).
+            repositories.maven {
+                name = "bundle"
+                url = uri(rootProject.layout.buildDirectory.dir("central"))
+            }
+            publications.withType<MavenPublication>().configureEach {
+                pom {
+                    name.set(artifactId)
+                    url.set("https://github.com/Authio-com/authio_kotlin")
+                    licenses {
+                        license {
+                            name.set("MIT")
+                            url.set("https://opensource.org/licenses/MIT")
+                        }
+                    }
+                    developers {
+                        developer {
+                            id.set("authio")
+                            name.set("Authio")
+                            email.set("releases@authio.com")
+                        }
+                    }
+                    scm {
+                        connection.set("scm:git:https://github.com/Authio-com/authio_kotlin.git")
+                        developerConnection.set("scm:git:ssh://git@github.com/Authio-com/authio_kotlin.git")
+                        url.set("https://github.com/Authio-com/authio_kotlin")
+                    }
+                }
+            }
         }
     }
 }

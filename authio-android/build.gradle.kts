@@ -2,6 +2,7 @@ plugins {
     id("com.android.library") version "8.6.1"
     kotlin("android") version "2.0.21"
     kotlin("plugin.serialization") version "2.0.21"
+    `maven-publish`
 }
 
 android {
@@ -29,6 +30,7 @@ android {
     publishing {
         singleVariant("release") {
             withSourcesJar()
+            withJavadocJar()
         }
     }
 }
@@ -61,4 +63,12 @@ dependencies {
     testImplementation(kotlin("test"))
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+}
+
+publishing {
+    publications.create<MavenPublication>("maven") {
+        // AGP registers the release component after this script has run.
+        afterEvaluate { from(components["release"]) }
+        pom.description.set("Authio for Android: email links, OAuth, passkeys and encrypted session storage.")
+    }
 }

@@ -49,14 +49,9 @@ dependencyResolutionManagement {
 
 // build.gradle.kts (your Android app module)
 dependencies {
-    implementation("com.authio:authio-android:0.1.0-alpha.0")
+    implementation("com.authio:authio-android:0.1.0")
 }
 ```
-
-> Maven Central publishing requires a Sonatype account + signing key.
-> Until that lands you can pull from the GitHub Packages mirror or
-> consume the `:authio-android` AAR built locally with
-> `./gradlew :authio-android:assembleRelease`.
 
 ---
 
@@ -120,14 +115,42 @@ private fun handleLink(intent: Intent?) {
 
 ### Passkeys
 
-> The Authio API does not accept passkeys from Android apps yet. The calls below
-> are ready for when it does; until then use email links or OAuth.
-
 ```kotlin
-// Pass passkeyOrigin = "https://example.com" (your website) to create().
+// Pass passkeyOrigin = "https://example.com" to create().
 val created = authio.signUpWithPasskey(email = "alice@example.com", activity = activity)
 val session = authio.signInWithPasskey(activity = activity)
 ```
+
+A passkey belongs to your website, and Android and Authio each check that your
+app may use it. Set up all three once:
+
+1. **Authio:** in the dashboard under **Developer → Allowed origins**, add your
+   website (`https://example.com`), then choose **Android app** and paste the
+   SHA-256 fingerprint of your signing certificate.
+2. **Your website:** serve this at
+   `https://example.com/.well-known/assetlinks.json` as `application/json`,
+   without a redirect:
+
+   ```json
+   [{
+     "relation": [
+       "delegate_permission/common.handle_all_urls",
+       "delegate_permission/common.get_login_creds"
+     ],
+     "target": {
+       "namespace": "android_app",
+       "package_name": "com.example.app",
+       "sha256_cert_fingerprints": ["AB:12:…"]
+     }
+   }]
+   ```
+3. **Your app:** pass that website as `passkeyOrigin`.
+
+With Play App Signing, use the fingerprint Play Console shows under **App
+signing**, not the one from your upload key. Add your debug certificate too if
+you want passkeys in debug builds; `./gradlew signingReport` prints it.
+
+`rp_origin_invalid` means step 1 is missing or has the wrong fingerprint.
 
 ### Multi-org flow
 
@@ -253,28 +276,13 @@ the SDK installed can still run `:authio-core:test`. Set
 The CI job sets the env var; Android Studio also sets it via the
 `local.properties` SDK path.
 
-### Publishing (when ready)
+### Publishing
 
-```bash
-./gradlew :authio-core:publishToMavenLocal
-./gradlew :authio-android:publishToMavenLocal
-```
-
-For Maven Central:
-
-1. Add Sonatype credentials to `~/.gradle/gradle.properties`:
-   ```properties
-   sonatypeUsername=…
-   sonatypePassword=…
-   signing.keyId=…
-   signing.password=…
-   signing.secretKeyRingFile=…
-   ```
-2. Apply the `signing` plugin to each subproject.
-3. `./gradlew publishToSonatype closeAndReleaseSonatypeStagingRepository`
-
-(The signing plugin is intentionally not pre-applied — it requires the
-publisher's PGP key.)
+1. Set the version in `build.gradle.kts` and `AUTHIO_SDK_VERSION`, and merge.
+2. Push the tag `vX.Y.Z`.
+3. Run **publish-kotlin** in
+   [authio_java](https://github.com/Authio-com/authio_java/actions/workflows/publish-kotlin.yml)
+   with that tag. It holds the Maven Central credentials for `com.authio`.
 
 ---
 

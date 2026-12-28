@@ -53,6 +53,15 @@ jobs:
       # Override gradle.properties (authio.includeAndroid=false by default) so
       # the :authio-android library + jetpack-compose example are included.
       - run: ./gradlew :authio-android:assembleRelease :examples:jetpack-compose:assembleDebug --console=plain -Pauthio.includeAndroid=true
+      # What Maven Central requires of each module.
+      - run: |
+          shopt -s extglob
+          ./gradlew publish --console=plain -Pauthio.includeAndroid=true
+          cd build/central/com/authio
+          for f in authio-core/*/authio-core-+([0-9.]).jar authio-android/*/authio-android-*.aar; do
+            base="${f%.*}"
+            ls "$f" "$base.pom" "$base-sources.jar" "$base-javadoc.jar"
+          done
       - if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
