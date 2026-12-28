@@ -6,6 +6,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.authio.AuthioJsonAccess
 import com.authio.AuthioSession
+import com.authio.PendingStore
 
 /**
  * Encrypted on-device session store. Wraps `EncryptedSharedPreferences`
@@ -21,19 +22,7 @@ import com.authio.AuthioSession
  */
 class AuthioStorage(context: Context) {
 
-    private val prefs: SharedPreferences = run {
-        val masterKey = MasterKey.Builder(context, MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-
-        EncryptedSharedPreferences.create(
-            context,
-            "authio.sessions",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
-        )
-    }
+    private val prefs: SharedPreferences = encryptedPrefs(context)
 
     fun storeSession(session: AuthioSession, account: String = DEFAULT_ACCOUNT) {
         val payload = AuthioJsonAccess.json.encodeToString(AuthioSession.serializer(), session)
@@ -61,4 +50,32 @@ class AuthioStorage(context: Context) {
         const val DEFAULT_ACCOUNT: String = "default"
         private const val KEY_PREFIX: String = "session:"
     }
+}
+
+/** Started sign-ins. Opened on first use, so creating the SDK does no disk work. */
+internal class EncryptedPendingStore(context: Context) : PendingStore {
+    private val prefs by lazy { encryptedPrefs(context) }
+
+    override fun read(): String? = prefs.getString(KEY, null)
+
+    override fun write(value: String?) {
+        prefs.edit().putString(KEY, value).commit()
+    }
+
+    private companion object {
+        const val KEY = "pending-sign-ins"
+    }
+}
+
+private fun encryptedPrefs(context: Context): SharedPreferences {
+    val masterKey = MasterKey.Builder(context, MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+        .build()
+    return EncryptedSharedPreferences.create(
+        context,
+        "authio.sessions",
+        masterKey,
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+    )
 }

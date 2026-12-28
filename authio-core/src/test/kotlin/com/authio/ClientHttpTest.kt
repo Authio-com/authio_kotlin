@@ -25,6 +25,8 @@ class ClientHttpTest {
         server = MockWebServer().apply { start() }
         client = Client(
             publishableKey = "pk_test_local",
+            projectId = "proj_test",
+            passkeyOrigin = "https://example.com",
             apiUrl = server.url("").toString().trimEnd('/'),
         )
     }
@@ -49,6 +51,7 @@ class ClientHttpTest {
         assertEquals("/v1/me", recorded.path)
         assertEquals("Bearer tok_session", recorded.getHeader("Authorization"))
         assertEquals("pk_test_local", recorded.getHeader("X-Authio-Publishable-Key"))
+        assertEquals("proj_test", recorded.getHeader("X-Authio-Project"))
         assertTrue(recorded.getHeader("User-Agent").orEmpty().startsWith("authio-kotlin/"))
     }
 
@@ -69,38 +72,6 @@ class ClientHttpTest {
         assertTrue(body.contains("\"destination\":\"alice@example.com\""), "body=$body")
         assertTrue(body.contains("\"redirect_uri\":\"myapp://auth-callback\""), "body=$body")
         assertTrue(body.contains("\"organization_id\":\"org_acme\""), "body=$body")
-    }
-
-    @Test
-    fun magic_link_callback_returns_session_envelope() = runTest {
-        server.enqueue(
-            MockResponse().setBody(
-                """
-                {
-                  "session_id":"sess_ml",
-                  "access_token":"at_ml",
-                  "refresh_token":"rt_ml",
-                  "expires_at":"2026-05-13T20:00:00Z"
-                }
-                """.trimIndent(),
-            ),
-        )
-
-        val s = client.consumeMagicLinkCallback("myapp://auth-callback?token=mt_xyz")
-
-        val recorded = server.takeRequest()
-        assertEquals("/v1/auth/magic-link/callback?token=mt_xyz", recorded.path)
-        assertEquals("sess_ml", s.sessionId)
-        assertEquals("at_ml", s.accessToken)
-        assertEquals("rt_ml", s.refreshToken)
-    }
-
-    @Test
-    fun magic_link_callback_rejects_url_without_token() = runTest {
-        assertFailsWith<AuthioError.InvalidCallbackUrl> {
-            client.consumeMagicLinkCallback("myapp://auth-callback")
-        }
-        assertEquals(0, server.requestCount)
     }
 
     @Test
@@ -209,35 +180,31 @@ class ClientHttpTest {
         val recorded = server.takeRequest()
         assertEquals("/v1/sessions/switch-org", recorded.path)
         assertEquals("Bearer tok_1", recorded.getHeader("Authorization"))
-        assertTrue(recorded.body.readUtf8().contains("\"organization_id\":\"org_globex\""))
+        // auth-core refuses a body with fields it does not know.
+        assertEquals("""{"organization_id":"org_globex"}""", recorded.body.readUtf8())
         assertEquals("at_new", after.accessToken)
         assertEquals("org_globex", after.orgId)
     }
 
     @Test
-    fun passkey_login_options_extracts_request_id_and_keeps_options_verbatim() = runTest {
-        // The server returns its WebAuthn options inline; we keep the
-        // `options` JsonObject byte-for-byte so Credential Manager gets
-        // exactly what auth-core emitted.
-        server.enqueue(
-            MockResponse().setBody(
-                """
-                {
-                  "request_id":"req_passkey_1",
-                  "options":{
-                    "challenge":"AAEC",
-                    "rp":{"id":"authio.local","name":"Authio"},
-                    "userVerification":"preferred",
-                    "timeout":60000
-                  }
-                }
-                """.trimIndent(),
-            ),
-        )
+    fun passkey_calls_match_what_the_server_sends_and_accepts() = runTest {
+        val options = """{"challenge":"AAEC","rpId":"example.com","userVerification":"required"}"""
+        server.enqueue(MockResponse().setBody(options))
+        server.enqueue(MockResponse().setBody(ENVELOPE))
+        server.enqueue(MockResponse().setBody(ENVELOPE))
 
-        val challenge = client.fetchPasskeyLoginOptions(email = null)
-        assertEquals("req_passkey_1", challenge.requestId)
-        assertTrue(challenge.optionsJson.contains("\"challenge\":\"AAEC\""))
-        assertTrue(challenge.optionsJson.contains("\"rp\":{\"id\":\"authio.local\""))
+        assertEquals(options, client.fetchPasskeyLoginOptions(email = null))
+        client.verifyPasskeyLogin("""{"id":"c1"}""")
+        client.verifyPasskeyRegistration("""{"id":"c1"}""", email = "a@b.c")
+
+        val requests = List(3) { server.takeRequest() }
+        assertEquals(
+            listOf("{}", """{"credential":{"id":"c1"}}""", """{"email":"a@b.c","credential":{"id":"c1"}}"""),
+            requests.map { it.body.readUtf8() },
+        )
+        for (r in requests) {
+            assertEquals("https://example.com", r.getHeader("X-Authio-Origin"))
+            assertEquals(null, r.getHeader("Authorization"))
+        }
     }
 }

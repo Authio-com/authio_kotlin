@@ -32,12 +32,12 @@ import com.authio.Client
 internal class PasskeyCeremonies(private val core: Client) {
 
     suspend fun login(activity: Activity, email: String?): AuthioSession {
-        val challenge = core.fetchPasskeyLoginOptions(email)
+        val options = core.fetchPasskeyLoginOptions(email)
         val cm = CredentialManager.create(activity)
 
         val request = GetCredentialRequest(
             credentialOptions = listOf(
-                GetPublicKeyCredentialOption(requestJson = challenge.optionsJson),
+                GetPublicKeyCredentialOption(requestJson = options),
             ),
         )
 
@@ -65,16 +65,15 @@ internal class PasskeyCeremonies(private val core: Client) {
         }
         return core.verifyPasskeyLogin(
             credentialJson = credential.authenticationResponseJson,
-            challenge = challenge,
         )
     }
 
     suspend fun register(activity: Activity, email: String): AuthioSession {
-        val challenge = core.fetchPasskeyRegistrationOptions(email)
+        val options = core.fetchPasskeyRegistrationOptions(email)
         val cm = CredentialManager.create(activity)
 
         val request = CreatePublicKeyCredentialRequest(
-            requestJson = challenge.optionsJson,
+            requestJson = options,
             preferImmediatelyAvailableCredentials = false,
         )
 
@@ -97,7 +96,6 @@ internal class PasskeyCeremonies(private val core: Client) {
 
         return core.verifyPasskeyRegistration(
             credentialJson = response.registrationResponseJson,
-            challenge = challenge,
             email = email,
         )
     }
