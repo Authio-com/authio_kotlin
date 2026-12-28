@@ -21,7 +21,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** SDK release version, surfaced in the User-Agent and useful for telemetry. */
-const val AUTHIO_SDK_VERSION: String = "0.1.0-alpha.0"
+const val AUTHIO_SDK_VERSION: String = "0.1.0"
 
 /**
  * Thin async wrapper around OkHttp. Public so the Android module can

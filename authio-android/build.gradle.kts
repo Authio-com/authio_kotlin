@@ -2,6 +2,7 @@ plugins {
     id("com.android.library") version "8.6.1"
     kotlin("android") version "2.0.21"
     kotlin("plugin.serialization") version "2.0.21"
+    `maven-publish`
 }
 
 android {
@@ -61,4 +62,20 @@ dependencies {
     testImplementation(kotlin("test"))
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+}
+
+// Maven Central requires a javadoc jar. AGP's generator crashes on this Kotlin
+// code, so ship the README, as Sonatype suggests.
+val javadocJar = tasks.register<Jar>("javadocJar") {
+    archiveClassifier.set("javadoc")
+    from(rootProject.file("README.md"))
+}
+
+publishing {
+    publications.create<MavenPublication>("maven") {
+        // AGP registers the release component after this script has run.
+        afterEvaluate { from(components["release"]) }
+        artifact(javadocJar)
+        pom.description.set("Authio for Android: email links, OAuth, passkeys and encrypted session storage.")
+    }
 }
