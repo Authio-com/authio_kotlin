@@ -1,10 +1,9 @@
 package com.authio
 
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -15,12 +14,10 @@ import java.util.concurrent.TimeUnit
  * Pure-JVM Authio client — covers every flow that doesn't need an
  * Activity / system UI:
  *
- *  * Magic-link send + callback consumption
+ *  * Email links and OAuth: starting them, and redeeming the deep link they
+ *    come back with
  *  * Session verification + refresh + revoke
  *  * Org switching + listing memberships
- *  * Building OAuth authorize URLs (the Custom Tabs launch lives in
- *    `:authio-android`, but URL construction belongs here so we can
- *    unit-test it without the Android SDK)
  *
  * For passkey ceremonies, instantiate [com.authio.android.AuthioAndroid]
  * from the Android module — it wraps this Client and adds the
@@ -28,135 +25,155 @@ import java.util.concurrent.TimeUnit
  */
 class Client internal constructor(
     val publishableKey: String,
+    val projectId: String,
     val apiUrl: String,
+    private val passkeyOrigin: String?,
     private val transport: HttpTransport,
+    pendingStore: PendingStore,
 ) {
+
+    private val pending = PendingSignIns(pendingStore)
 
     /**
      * Public constructor. Builds an [OkHttpClient] with sensible
-     * defaults: 10 s connect, 30 s read, follow redirects off (we want
-     * the magic-link callback to land on us, not the IdP). Pass your
+     * defaults: 10 s connect, 30 s read, follow redirects off. Pass your
      * own via [okHttp] if you need cookies / interceptors / TLS pinning.
+     *
+     * @param projectId the project's `proj_…` id. Every sign-in call is
+     *   scoped by it.
+     * @param passkeyOrigin the https origin your passkeys belong to, e.g.
+     *   `https://example.com`. Apps send no Origin header.
+     * @param pendingStore keeps started sign-ins. The default forgets them
+     *   when the process ends; `AuthioAndroid` passes a lasting one.
      */
     constructor(
         publishableKey: String,
+        projectId: String,
         apiUrl: String = DEFAULT_API_URL,
+        passkeyOrigin: String? = null,
         okHttp: OkHttpClient? = null,
+        pendingStore: PendingStore? = null,
     ) : this(
-        publishableKey = require(publishableKey),
+        publishableKey = require("publishableKey", publishableKey),
+        projectId = require("projectId", projectId),
         apiUrl = sanitizeUrl(apiUrl),
+        passkeyOrigin = passkeyOrigin,
         transport = HttpTransport(
             baseUrl = sanitizeUrl(apiUrl),
             publishableKey = publishableKey,
+            projectId = projectId,
             ok = okHttp ?: defaultOk(),
         ),
+        pendingStore = pendingStore ?: MemoryPendingStore(),
     )
 
     // -------------------------------------------------------------------
-    //  Magic link
+    //  Email link and OAuth
     // -------------------------------------------------------------------
 
     /**
-     * Send a magic link to [destination] (email or phone-with-prefix).
-     * The link, when clicked / tapped, hits `/v1/auth/magic-link/callback`
-     * which then redirects to [redirectUri].
-     *
-     * On Android, `redirectUri` is your custom-scheme deep link
-     * (e.g. `myapp://auth-callback`). On Web you pass the URL of the
-     * page that calls [consumeMagicLinkCallback].
+     * Send a magic link to [destination] (email or phone-with-prefix). After
+     * the person taps it they land on [redirectUri], your app's deep link
+     * (e.g. `myapp://auth-callback`). Pass that link to [consumeCallback].
      */
     suspend fun sendMagicLink(
         destination: String,
         redirectUri: String,
         organizationId: String? = null,
     ) {
+        val started = pending.start(redirectUri)
         val body = buildJsonObject {
             put("destination", destination)
-            put("redirect_uri", redirectUri)
+            put("redirect_uri", started.redirectUri)
+            put("client_state_nonce", started.nonce)
             if (organizationId != null) put("organization_id", organizationId)
         }
-        transport.postNoResponse("/v1/auth/magic-link/send", body.toString())
+        try {
+            transport.postNoResponse("/v1/auth/magic-link/send", body.toString())
+        } catch (e: AuthioError) {
+            pending.finish(started)
+            throw e
+        }
     }
 
     /**
-     * Consume a magic-link callback URL and exchange it for a session.
-     * Pass the *full* deep-link your activity received; the SDK extracts
-     * `?token=…` and POSTs it to auth-core with `Accept: application/json`,
-     * which causes auth-core to return the session envelope as JSON
-     * (its default behaviour for browsers is a 302 redirect).
+     * Start an OAuth sign-in and return the URL to open in the person's
+     * browser. They come back to [redirectUri]; pass that link to
+     * [consumeCallback].
      */
-    suspend fun consumeMagicLinkCallback(url: String): AuthioSession {
-        val token = extractQuery(url, "token")
-            ?: throw AuthioError.InvalidCallbackUrl("magic-link callback URL has no `token` parameter")
-        return transport.postRaw(
-            path = "/v1/auth/magic-link/callback",
-            rawJsonBody = "{}",
-            respSerializer = AuthioSession.serializer(),
-            query = mapOf("token" to token),
-        )
-    }
-
-    // -------------------------------------------------------------------
-    //  OAuth
-    // -------------------------------------------------------------------
-
-    /**
-     * Build the OAuth authorize URL the user's browser tab should land
-     * on. Kept synchronous because it's pure string assembly — perfect
-     * for unit tests without a network. The Android module then opens
-     * this URL in a Custom Tab.
-     */
-    fun buildOAuthAuthorizeUrl(
+    fun startOAuth(
         provider: OAuthProvider,
         redirectUri: String,
-        state: String,
         organizationId: String? = null,
     ): String {
-        val builder = "$apiUrl/v1/auth/oauth/${provider.id}/authorize"
+        val started = pending.start(redirectUri)
+        return "$apiUrl/v1/auth/oauth/${provider.id}/authorize"
             .toHttpUrl()
             .newBuilder()
-            .addQueryParameter("redirect_uri", redirectUri)
-            .addQueryParameter("state", state)
-            .addQueryParameter("publishable_key", publishableKey)
-        if (organizationId != null) builder.addQueryParameter("organization_id", organizationId)
-        return builder.build().toString()
+            .addQueryParameter("redirect_uri", started.redirectUri)
+            // The browser can't send our headers, so the project goes in the URL.
+            .addQueryParameter("project_id", projectId)
+            .addQueryParameter("client_state_nonce", started.nonce)
+            .apply { if (organizationId != null) addQueryParameter("organization_id", organizationId) }
+            .build()
+            .toString()
     }
 
+    /** True when [url] is a link that ends a sign-in, so you can chain other handlers. */
+    fun isCallback(url: String): Boolean =
+        parseQueryString(url)?.let {
+            ("code" in it && "client_state_nonce" in it) || "error" in it
+        } ?: false
+
     /**
-     * Parse the `?...` portion of an OAuth callback deep-link. We use
-     * `java.net.URI` rather than OkHttp's `HttpUrl` because the latter
-     * only accepts `http`/`https` schemes — and Android deep-links are
-     * almost always custom schemes like `myapp://auth-callback`.
+     * Exchange the deep link that ends an email-link or OAuth sign-in for a
+     * session. After a failed exchange the same link can be passed again.
+     *
+     * @throws AuthioError.InvalidCallbackUrl if this device did not start the
+     *   sign-in, or it has expired.
      */
-    fun parseOAuthCallback(url: String): OAuthCallback {
+    suspend fun consumeCallback(url: String): AuthioSession {
         val params = parseQueryString(url)
-            ?: throw AuthioError.InvalidCallbackUrl("not a valid URL: $url")
-
-        val state = params["state"]
-        val accessToken = params["access_token"]
-        val sessionId = params["session_id"]
-        val error = params["error"]
-        val errorDescription = params["error_description"]
-
-        if (error != null) {
+            ?: throw AuthioError.InvalidCallbackUrl("the link has no parameters")
+        params["error"]?.let {
             throw AuthioError.Api(
-                message = errorDescription ?: error,
-                code = "oauth.$error",
+                message = params["error_description"] ?: it,
+                code = "oauth.$it",
                 status = 0,
             )
         }
-        if (accessToken == null || sessionId == null) {
+        val code = params["code"]
+        val started = params["client_state_nonce"]?.let(pending::find)
+        if (code.isNullOrEmpty() || started == null) {
             throw AuthioError.InvalidCallbackUrl(
-                "OAuth callback missing required `session_id` / `access_token` parameters",
+                "this sign-in was not started on this device, or it has expired",
             )
         }
-        return OAuthCallback(
-            sessionId = sessionId,
-            accessToken = accessToken,
-            refreshToken = params["refresh_token"],
-            expiresAt = params["expires_at"] ?: "",
-            state = state,
-        )
+        val body = buildJsonObject {
+            put("code", code)
+            put("redirect_uri", started.redirectUri)
+            put("client_state_nonce", started.nonce)
+        }
+        // Kept until it succeeds: the code survives a failed exchange.
+        return postForSession("/v1/auth/session-handoff/exchange", body.toString())
+            .also { pending.finish(started) }
+    }
+
+    /** A risky sign-in is answered with a challenge instead of a session. */
+    private suspend fun postForSession(
+        path: String,
+        body: String,
+        headers: Map<String, String> = emptyMap(),
+    ): AuthioSession {
+        val json = transport.postRaw(path, body, JsonObject.serializer(), headers = headers)
+        if ((json["decision"] as? JsonPrimitive)?.content == "step_up") {
+            throw AuthioError.StepUpRequired()
+        }
+        return try {
+            AuthioJson.decodeFromJsonElement(AuthioSession.serializer(), json)
+        } catch (t: IllegalArgumentException) {
+            throw AuthioError.Decode("the server returned no session: ${t.message}", t)
+        }
     }
 
     // -------------------------------------------------------------------
@@ -192,7 +209,6 @@ class Client internal constructor(
      */
     suspend fun switchOrganization(session: AuthioSession, to: String): AuthioSession {
         val body = buildJsonObject {
-            put("session_id", session.sessionId)
             put("organization_id", to)
         }
         return transport.postRaw(
@@ -209,7 +225,6 @@ class Client internal constructor(
      */
     suspend fun selectOrganization(session: AuthioSession, organizationId: String): AuthioSession {
         val body = buildJsonObject {
-            put("session_id", session.sessionId)
             put("organization_id", organizationId)
         }
         return transport.postRaw(
@@ -233,89 +248,57 @@ class Client internal constructor(
     //  Passkey wire helpers — used by the Android module
     // -------------------------------------------------------------------
 
-    /**
-     * Fetch the WebAuthn registration options for [email] and return them
-     * verbatim as a JSON string. The Android module passes this string
-     * directly to `CreatePublicKeyCredentialRequest(requestJson)`.
-     *
-     * Returns the [PasskeyChallenge] holding the raw JSON + the
-     * `request_id` that the matching `/verify` call must echo back.
-     */
-    suspend fun fetchPasskeyRegistrationOptions(email: String): PasskeyChallenge {
-        val body = buildJsonObject { put("email", email) }
-        return transport.postRaw(
-            path = "/v1/auth/passkey/register/options",
-            rawJsonBody = body.toString(),
-            respSerializer = PasskeyOptionsEnvelope.serializer(),
-        ).asChallenge()
-    }
+    private val passkeyHeaders: Map<String, String> =
+        passkeyOrigin?.let { mapOf("X-Authio-Origin" to it) } ?: emptyMap()
 
     /**
-     * Same shape as [fetchPasskeyRegistrationOptions], but for login.
-     * Pass `email = null` to trigger a *discoverable* (a.k.a. usernameless)
-     * passkey ceremony — the device shows the user the list of credentials
-     * registered for the RP.
+     * Fetch the WebAuthn registration options for [email], verbatim, as the
+     * JSON string `CreatePublicKeyCredentialRequest(requestJson)` takes.
      */
-    suspend fun fetchPasskeyLoginOptions(email: String?): PasskeyChallenge {
-        val body = buildJsonObject {
-            if (email != null) put("email", email)
-        }
-        return transport.postRaw(
-            path = "/v1/auth/passkey/login/options",
-            rawJsonBody = body.toString(),
-            respSerializer = PasskeyOptionsEnvelope.serializer(),
-        ).asChallenge()
-    }
+    suspend fun fetchPasskeyRegistrationOptions(email: String): String =
+        fetchPasskeyOptions("/v1/auth/passkey/register/options", email)
 
     /**
-     * Hand the raw `PublicKeyCredential` JSON returned by Credential
-     * Manager back to auth-core for verification. On success the server
-     * mints a session envelope.
+     * Same, for login. Pass `email = null` for a *discoverable* ceremony: the
+     * device lists the passkeys it holds for this site.
      */
-    suspend fun verifyPasskeyRegistration(
-        credentialJson: String,
-        challenge: PasskeyChallenge,
-        email: String,
-    ): AuthioSession {
-        // Compose the body as a literal string so we can splice the raw
-        // `credentialJson` (already a valid JSON object emitted by
-        // CredentialManager) without round-tripping through JsonObject
-        // and risking re-ordering / re-encoding of the WebAuthn fields.
-        val rebuilt =
-            """{"email":${quote(email)},"request_id":${quote(challenge.requestId)},"credential":$credentialJson}"""
-        return transport.postRaw(
-            path = "/v1/auth/passkey/register/verify",
-            rawJsonBody = rebuilt,
-            respSerializer = AuthioSession.serializer(),
+    suspend fun fetchPasskeyLoginOptions(email: String?): String =
+        fetchPasskeyOptions("/v1/auth/passkey/login/options", email)
+
+    private suspend fun fetchPasskeyOptions(path: String, email: String?): String =
+        transport.postRaw(
+            path = path,
+            rawJsonBody = buildJsonObject { if (email != null) put("email", email) }.toString(),
+            respSerializer = JsonObject.serializer(),
+            headers = passkeyHeaders,
+        ).toString()
+
+    /**
+     * Hand the `PublicKeyCredential` JSON returned by Credential Manager to
+     * auth-core for verification, which answers with a session.
+     */
+    suspend fun verifyPasskeyRegistration(credentialJson: String, email: String): AuthioSession =
+        postForSession(
+            "/v1/auth/passkey/register/verify",
+            """{"email":${quote(email)},"credential":$credentialJson}""",
+            passkeyHeaders,
         )
-    }
 
-    suspend fun verifyPasskeyLogin(
-        credentialJson: String,
-        challenge: PasskeyChallenge,
-    ): AuthioSession {
-        val rebuilt = """{"request_id":${quote(challenge.requestId)},"credential":$credentialJson}"""
-        return transport.postRaw(
-            path = "/v1/auth/passkey/login/verify",
-            rawJsonBody = rebuilt,
-            respSerializer = AuthioSession.serializer(),
+    suspend fun verifyPasskeyLogin(credentialJson: String): AuthioSession =
+        postForSession(
+            "/v1/auth/passkey/login/verify",
+            """{"credential":$credentialJson}""",
+            passkeyHeaders,
         )
-    }
 
     private fun quote(s: String): String =
         AuthioJson.encodeToString(String.serializer(), s)
 
     companion object {
-        const val DEFAULT_API_URL: String = "https://api.authio.com"
+        const val DEFAULT_API_URL: String = "https://identity.authio.com"
 
-        private fun require(publishableKey: String): String {
-            if (publishableKey.isBlank()) {
-                throw AuthioError.Config("publishableKey must not be blank")
-            }
-            // Permit pk_test_, pk_live_, or anything callers want — the
-            // server is the source of truth on what's accepted.
-            return publishableKey
-        }
+        private fun require(name: String, value: String): String =
+            value.ifBlank { throw AuthioError.Config("$name must not be blank") }
 
         internal fun sanitizeUrl(url: String): String {
             if (url.isBlank()) throw AuthioError.Config("apiUrl must not be blank")
@@ -334,9 +317,6 @@ class Client internal constructor(
             .followRedirects(false)
             .build()
 
-        internal fun extractQuery(url: String, name: String): String? =
-            parseQueryString(url)?.get(name)
-
         /**
          * Pull the query parameters out of any URL — `https://`, `myapp://`,
          * `intent://`, whatever. Returns `null` if the input isn't a URI
@@ -352,48 +332,13 @@ class Client internal constructor(
                     val idx = pair.indexOf('=')
                     val name = if (idx < 0) pair else pair.substring(0, idx)
                     val value = if (idx < 0) "" else pair.substring(idx + 1)
+                    // The Charset overload needs Android 13.
                     put(
-                        java.net.URLDecoder.decode(name, Charsets.UTF_8),
-                        java.net.URLDecoder.decode(value, Charsets.UTF_8),
+                        java.net.URLDecoder.decode(name, "UTF-8"),
+                        java.net.URLDecoder.decode(value, "UTF-8"),
                     )
                 }
             }
         }
     }
-}
-
-/** Result of [Client.parseOAuthCallback]. */
-data class OAuthCallback(
-    val sessionId: String,
-    val accessToken: String,
-    val refreshToken: String?,
-    val expiresAt: String,
-    val state: String?,
-) {
-    fun toSession(): AuthioSession = AuthioSession(
-        sessionId = sessionId,
-        accessToken = accessToken,
-        refreshToken = refreshToken,
-        expiresAt = expiresAt,
-    )
-}
-
-/**
- * Holder for a server-issued WebAuthn challenge. [optionsJson] is what
- * Credential Manager wants verbatim; [requestId] correlates the
- * /options call with the matching /verify call so auth-core can rebind
- * to the same in-flight request.
- */
-data class PasskeyChallenge(
-    val optionsJson: String,
-    val requestId: String,
-)
-
-@Serializable
-internal data class PasskeyOptionsEnvelope(
-    @SerialName("request_id") val requestId: String,
-    val options: JsonObject,
-) {
-    fun asChallenge(): PasskeyChallenge =
-        PasskeyChallenge(optionsJson = options.toString(), requestId = requestId)
 }

@@ -37,6 +37,7 @@ const val AUTHIO_SDK_VERSION: String = "0.1.0-alpha.0"
 internal class HttpTransport(
     private val baseUrl: String,
     private val publishableKey: String,
+    private val projectId: String,
     private val ok: OkHttpClient,
     private val json: Json = AuthioJson,
 ) {
@@ -89,7 +90,7 @@ internal class HttpTransport(
         rawJsonBody: String,
         respSerializer: KSerializer<Resp>,
         bearer: String? = null,
-        query: Map<String, String> = emptyMap(),
+        headers: Map<String, String> = emptyMap(),
     ): Resp {
         val payload = rawJsonBody.toRequestBody(mediaJson)
         return execWithBytes(
@@ -97,7 +98,7 @@ internal class HttpTransport(
             path = path,
             body = payload,
             bearer = bearer,
-            query = query,
+            headers = headers,
         ).let { decodeOrThrow(it, respSerializer) }
     }
 
@@ -139,6 +140,7 @@ internal class HttpTransport(
         body: RequestBody?,
         bearer: String?,
         query: Map<String, String> = emptyMap(),
+        headers: Map<String, String> = emptyMap(),
     ): String {
         val url = "$trimmedBase$path".toHttpUrl().newBuilder().apply {
             for ((k, v) in query) addQueryParameter(k, v)
@@ -147,13 +149,22 @@ internal class HttpTransport(
         val req = Request.Builder()
             .url(url)
             .method(method, body)
-            .addHeader("Authorization", "Bearer ${bearer ?: publishableKey}")
-            .addHeader("X-Authio-Publishable-Key", publishableKey)
-            .addHeader("Accept", "application/json")
-            .addHeader("User-Agent", "authio-kotlin/$AUTHIO_SDK_VERSION")
+            .authioHeaders(bearer, headers)
             .build()
 
         return execRaw(req)
+    }
+
+    private fun Request.Builder.authioHeaders(
+        bearer: String?,
+        extra: Map<String, String> = emptyMap(),
+    ): Request.Builder = apply {
+        addHeader("X-Authio-Publishable-Key", publishableKey)
+        addHeader("X-Authio-Project", projectId)
+        addHeader("Accept", "application/json")
+        addHeader("User-Agent", "authio-kotlin/$AUTHIO_SDK_VERSION")
+        if (bearer != null) addHeader("Authorization", "Bearer $bearer")
+        for ((name, value) in extra) addHeader(name, value)
     }
 
     private suspend fun execRaw(
@@ -165,10 +176,7 @@ internal class HttpTransport(
         val req = Request.Builder()
             .url("$trimmedBase$path")
             .method(method, body)
-            .addHeader("Authorization", "Bearer ${bearer ?: publishableKey}")
-            .addHeader("X-Authio-Publishable-Key", publishableKey)
-            .addHeader("Accept", "application/json")
-            .addHeader("User-Agent", "authio-kotlin/$AUTHIO_SDK_VERSION")
+            .authioHeaders(bearer)
             .build()
         return execRawAndCheck(req)
     }

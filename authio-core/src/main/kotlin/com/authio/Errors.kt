@@ -66,7 +66,11 @@ sealed class AuthioError(
     class PasskeyCeremonyFailed(message: String, cause: Throwable? = null) :
         AuthioError(message, "passkey.ceremony_failed", cause = cause)
 
-    /** Magic-link or OAuth callback URL was malformed. */
+    /** The server wants an extra sign-in step before it issues a session. */
+    class StepUpRequired(message: String = "An extra sign-in step is required.") :
+        AuthioError(message, "step_up_required")
+
+    /** The sign-in link was not started on this device, has expired, or is malformed. */
     class InvalidCallbackUrl(message: String) :
         AuthioError(message, "invalid_callback_url")
 }

@@ -19,6 +19,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,31 +31,37 @@ import androidx.compose.ui.unit.dp
 import com.authio.AuthioError
 import com.authio.AuthioSession
 import com.authio.MembershipWithOrg
+import com.authio.OAuthProvider
 import com.authio.android.AuthioAndroid
 import com.authio.android.AuthioStorage
 // AGP generates BuildConfig under the Android `namespace`
 // (com.authio.example.compose), not the Kotlin file's package
 // (com.authio.example). Explicit import so MainActivity.kt resolves
-// BuildConfig.AUTHIO_PUBLISHABLE_KEY / AUTHIO_API_URL.
+// BuildConfig.AUTHIO_PUBLISHABLE_KEY / AUTHIO_PROJECT_ID.
 import com.authio.example.compose.BuildConfig
 import kotlinx.coroutines.launch
 
-private val authio = AuthioAndroid.create(
-    publishableKey = BuildConfig.AUTHIO_PUBLISHABLE_KEY,
-    apiUrl = BuildConfig.AUTHIO_API_URL,
-)
-
 class MainActivity : ComponentActivity() {
+
+    private val authio by lazy {
+        AuthioAndroid.create(
+            context = applicationContext,
+            publishableKey = BuildConfig.AUTHIO_PUBLISHABLE_KEY,
+            projectId = BuildConfig.AUTHIO_PROJECT_ID,
+        )
+    }
+
+    /** The deep link that ends an email-link or OAuth sign-in. */
+    private var callback by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Drain any inbound deep link (cold-start path).
-        intent?.data?.toString()?.let(::handleDeepLink)
+        if (savedInstanceState == null) callback = intent?.data?.toString()
 
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    AuthioExampleApp(activity = this)
+                    AuthioExampleApp(activity = this, authio = authio, callback = callback)
                 }
             }
         }
@@ -62,16 +69,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.data?.toString()?.let(::handleDeepLink)
-    }
-
-    private fun handleDeepLink(url: String) {
-        // OAuth callbacks land in the OAuthCustomTabs registry — the
-        // suspending signInWithOAuth() call resumes from there.
-        if (authio.handleOAuthCallback(url)) return
-        // Magic-link callbacks need a coroutine; the screen consumes
-        // them via `consumeMagicLinkCallback` and updates UI state.
-        // (See AuthioExampleApp for the suspending call.)
+        callback = intent.data?.toString()
     }
 }
 
@@ -84,7 +82,7 @@ class MainActivity : ComponentActivity() {
  *   * Sign out
  */
 @Composable
-private fun AuthioExampleApp(activity: ComponentActivity) {
+private fun AuthioExampleApp(activity: ComponentActivity, authio: AuthioAndroid, callback: String?) {
     val context = LocalContext.current
     val storage = remember { AuthioStorage(context) }
     val scope = rememberCoroutineScope()
@@ -94,6 +92,18 @@ private fun AuthioExampleApp(activity: ComponentActivity) {
     var status by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var orgMenuOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(callback) {
+        if (callback == null || !authio.isCallback(callback)) return@LaunchedEffect
+        runCatching { authio.consumeCallback(callback) }
+            .onSuccess {
+                session = it
+                storage.storeSession(it)
+                memberships = it.memberships
+                status = "Signed in as ${it.user?.email}"
+            }
+            .onFailure { status = it.toUiMessage() }
+    }
 
     Column(
         modifier = Modifier
@@ -150,6 +160,12 @@ private fun AuthioExampleApp(activity: ComponentActivity) {
                         .onFailure { status = it.toUiMessage() }
                 }
             }) { Text("Send magic link") }
+
+            OutlinedButton(onClick = {
+                runCatching {
+                    authio.startOAuth(OAuthProvider.GOOGLE, "myapp://auth-callback", activity)
+                }.onFailure { status = it.toUiMessage() }
+            }) { Text("Continue with Google") }
         } else {
             val s = session!!
             Text("Signed in as ${s.user?.email ?: s.userId}")

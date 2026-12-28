@@ -26,7 +26,7 @@ Official **Kotlin / Android SDK** for [Authio](https://authio.com) — the
 
 | Module                          | What it is                                                                 | Build target |
 |---------------------------------|----------------------------------------------------------------------------|--------------|
-| `:authio-core`                  | Pure Kotlin/JVM. HTTP, JSON, types, magic-link, OAuth URL building, sessions. | JVM 17       |
+| `:authio-core`                  | Pure Kotlin/JVM. HTTP, JSON, types, email links, OAuth, sessions. | JVM 17       |
 | `:authio-android`               | Android library. Adds Credential Manager passkey, Custom Tabs OAuth, EncryptedSharedPreferences. | `compileSdk` 34, `minSdk` 28 |
 | `:examples:jetpack-compose`     | Reference Compose app — sign-in, magic-link, org switching.                | Android app  |
 
@@ -69,12 +69,14 @@ import com.authio.android.AuthioAndroid
 import com.authio.android.AuthioStorage
 
 val authio = AuthioAndroid.create(
+    context = applicationContext,
     publishableKey = "pk_live_…",
-    apiUrl = "https://api.authio.com", // or your self-hosted control plane
+    projectId = "proj_…",
 )
 
-// Sign in with a passkey — pass an Activity (Credential Manager needs it).
-val session: AuthioSession = authio.signInWithPasskey(activity = activity)
+// Email a sign-in link; the deep link it returns with becomes a session (below).
+authio.sendMagicLink("alice@example.com", redirectUri = "myapp://auth-callback")
+val session: AuthioSession = authio.consumeCallback(url)
 
 // Persist across app launches.
 val store = AuthioStorage(context)
@@ -86,54 +88,46 @@ val cached = store.loadSession() ?: run {
 }
 ```
 
-### Sign up a new passkey
+### Email link and OAuth
+
+Both leave your app and come back as a deep link with a one-time code.
 
 ```kotlin
-val session = authio.signUpWithPasskey(
-    email = "alice@example.com",
-    activity = activity,
-)
+authio.sendMagicLink("alice@example.com", redirectUri = "myapp://auth-callback")
+
+// or, in a Custom Tab:
+authio.startOAuth(OAuthProvider.GOOGLE, redirectUri = "myapp://auth-callback", activity)
 ```
 
-### Magic link (email or SMS)
+In the activity that owns the `myapp://auth-callback` intent-filter, hand over
+the link from **both** `onCreate` and `onNewIntent`: Android may have closed your
+app while the browser was open.
 
 ```kotlin
-authio.sendMagicLink(
-    destination = "alice@example.com",
-    redirectUri = "myapp://auth-callback",
-)
-
-// In your activity that owns the `myapp://auth-callback` intent-filter:
-override fun onNewIntent(intent: Intent) {
-    super.onNewIntent(intent)
-    val url = intent.data?.toString() ?: return
+private fun handleLink(intent: Intent?) {
+    val url = intent?.data?.toString() ?: return
+    if (!authio.isCallback(url)) return
     lifecycleScope.launch {
-        val session = authio.consumeMagicLinkCallback(url)
-        store.storeSession(session)
+        store.storeSession(authio.consumeCallback(url))
     }
 }
 ```
 
-### OAuth via Custom Tabs
+- `redirectUri` needs a name after the slashes: `myapp://auth-callback`, not
+  `myapp:///auth-callback`.
+- A link only works on the device that asked for it, within 15 minutes. This
+  stops someone signing a person into the wrong account by sending them a link.
+
+### Passkeys
+
+> The Authio API does not accept passkeys from Android apps yet. The calls below
+> are ready for when it does; until then use email links or OAuth.
 
 ```kotlin
-val session = authio.signInWithOAuth(
-    provider = OAuthProvider.GOOGLE,
-    redirectUri = "myapp://auth-callback",
-    activity = activity,
-)
+// Pass passkeyOrigin = "https://example.com" (your website) to create().
+val created = authio.signUpWithPasskey(email = "alice@example.com", activity = activity)
+val session = authio.signInWithPasskey(activity = activity)
 ```
-
-…and in `onNewIntent`:
-
-```kotlin
-override fun onNewIntent(intent: Intent) {
-    super.onNewIntent(intent)
-    intent.data?.toString()?.let { authio.handleOAuthCallback(it) }
-}
-```
-
-The suspending `signInWithOAuth` resumes once the redirect returns.
 
 ### Multi-org flow
 
@@ -214,9 +208,8 @@ Declare the deep link in your `AndroidManifest.xml`:
 </activity>
 ```
 
-`singleTask` is important — without it the deep-link redirect would
-spawn a second `MainActivity` instance and break the in-flight OAuth
-flow.
+`singleTask` returns the person to the `MainActivity` they left instead of
+opening a second one.
 
 For passkeys to work the relying-party domain must serve a
 `.well-known/assetlinks.json` file authorising your app's signature.

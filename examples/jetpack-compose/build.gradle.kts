@@ -15,18 +15,18 @@ android {
         versionCode = 1
         versionName = "0.1.0"
 
-        // Wired into BuildConfig.AUTHIO_PUBLISHABLE_KEY / AUTHIO_API_URL.
+        // Wired into BuildConfig.AUTHIO_*.
         // Override locally with `~/.gradle/gradle.properties`:
         //   authio.publishableKey=pk_test_yours
-        //   authio.apiUrl=https://api.authio.com
+        //   authio.projectId=proj_yours
         val publishableKey = providers.gradleProperty("authio.publishableKey")
             .orElse("pk_test_replace_me")
             .get()
-        val apiUrl = providers.gradleProperty("authio.apiUrl")
-            .orElse("https://authioauth-core-production.up.railway.app")
+        val projectId = providers.gradleProperty("authio.projectId")
+            .orElse("proj_replace_me")
             .get()
         buildConfigField("String", "AUTHIO_PUBLISHABLE_KEY", "\"$publishableKey\"")
-        buildConfigField("String", "AUTHIO_API_URL", "\"$apiUrl\"")
+        buildConfigField("String", "AUTHIO_PROJECT_ID", "\"$projectId\"")
     }
 
     buildFeatures {

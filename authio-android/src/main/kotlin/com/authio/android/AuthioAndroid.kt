@@ -2,6 +2,8 @@ package com.authio.android
 
 import android.app.Activity
 import android.content.Context
+import android.net.Uri
+import androidx.browser.customtabs.CustomTabsIntent
 import com.authio.AuthioError
 import com.authio.AuthioSession
 import com.authio.Client
@@ -18,11 +20,10 @@ import com.authio.OAuthProvider
  *  * OAuth via Chrome Custom Tabs — also Activity-bound.
  *  * Encrypted session storage via [AuthioStorage].
  *
- * Magic link `send` and `consume` flow through [Client] directly because
- * they don't need an Activity (the system calls back into your manifest
- * intent-filter, you parse the URL, you call the suspend function).
+ * Email links and OAuth leave the app and come back as a deep link. Pass that
+ * link to [consumeCallback], which returns the session.
  *
- * Multi-org-first: [signInWithPasskey] / [signInWithOAuth] return a
+ * Multi-org-first: [signInWithPasskey] / [consumeCallback] return a
  * session whose `activeOrganization` may be `null` if the user has more
  * than one membership and no `default_organization_id`. Apps should
  * inspect [AuthioSession.memberships] and call [switchOrganization] to
@@ -31,7 +32,6 @@ import com.authio.OAuthProvider
 class AuthioAndroid private constructor(
     val core: Client,
     private val passkeys: PasskeyCeremonies = PasskeyCeremonies(core),
-    private val oauth: OAuthCustomTabs = OAuthCustomTabs(core),
 ) {
 
     /**
@@ -69,39 +69,28 @@ class AuthioAndroid private constructor(
     }
 
     /**
-     * Consume a magic-link callback URL (the deep link your activity
-     * received from `onNewIntent` / a manifest intent-filter).
+     * Open an OAuth sign-in in a Custom Tab. The person comes back to
+     * [redirectUri]; pass that link to [consumeCallback].
      */
-    suspend fun consumeMagicLinkCallback(url: String): AuthioSession =
-        core.consumeMagicLinkCallback(url = url)
-
-    /**
-     * OAuth via Custom Tabs. Suspends until the user completes (or
-     * cancels) the redirect flow.
-     *
-     * @throws AuthioError.UserCancelled if the user dismisses the
-     *   browser tab without completing the flow.
-     */
-    suspend fun signInWithOAuth(
+    fun startOAuth(
         provider: OAuthProvider,
         redirectUri: String,
         activity: Activity,
         organizationId: String? = null,
-    ): AuthioSession = oauth.signIn(
-        provider = provider,
-        redirectUri = redirectUri,
-        activity = activity,
-        organizationId = organizationId,
-    )
+    ) {
+        val url = core.startOAuth(provider, redirectUri, organizationId)
+        CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(activity, Uri.parse(url))
+    }
+
+    /** True when [url] is a link that ends a sign-in, so you can chain other handlers. */
+    fun isCallback(url: String): Boolean = core.isCallback(url)
 
     /**
-     * Hand a deep-link Intent's data URL into the SDK to complete an
-     * OAuth flow. Call this from your activity's `onNewIntent` (or from
-     * the dedicated callback activity declared in your manifest).
-     * Returns `false` if the URL doesn't look like one of *our* OAuth
-     * callbacks (so you can chain other handlers).
+     * Exchange the deep link that ends an email-link or OAuth sign-in for a
+     * session. Call it from `onCreate` and `onNewIntent`: Android may have
+     * closed your app while the browser was open.
      */
-    fun handleOAuthCallback(url: String): Boolean = oauth.handle(url)
+    suspend fun consumeCallback(url: String): AuthioSession = core.consumeCallback(url)
 
     /** Best-effort verification (`GET /v1/me`). */
     suspend fun verify(session: AuthioSession): Boolean = core.verify(session)
@@ -119,10 +108,19 @@ class AuthioAndroid private constructor(
 
     companion object {
         fun create(
+            context: Context,
             publishableKey: String,
+            projectId: String,
             apiUrl: String = Client.DEFAULT_API_URL,
+            passkeyOrigin: String? = null,
         ): AuthioAndroid = AuthioAndroid(
-            core = Client(publishableKey = publishableKey, apiUrl = apiUrl),
+            core = Client(
+                publishableKey = publishableKey,
+                projectId = projectId,
+                apiUrl = apiUrl,
+                passkeyOrigin = passkeyOrigin,
+                pendingStore = EncryptedPendingStore(context.applicationContext),
+            ),
         )
     }
 }
